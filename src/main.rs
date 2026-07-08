@@ -13,7 +13,7 @@ use std::env;
 use std::rc::Rc;
 
 use windows::core::Result as WinResult;
-use windows::Win32::Foundation::{HWND, RPC_E_DISCONNECTED};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
     COINIT_APARTMENTTHREADED,
@@ -69,12 +69,15 @@ impl App {
     }
 
     fn is_alive(&self) -> bool {
-        unsafe {
-            match self.shell_windows.Count() {
-                Ok(_) => true,
-                Err(e) => e.code() != RPC_E_DISCONNECTED,
-            }
-        }
+        // ANY failure means our ShellWindows proxy is unusable — a healthy Count()
+        // never fails. Explorer restarts surface as different HRESULTs depending on
+        // timing (RPC_E_DISCONNECTED, 0x800706BA "RPC server unavailable", ...).
+        // We previously only treated RPC_E_DISCONNECTED as dead, which left us
+        // permanently attached to a dead proxy: every merge then failed with
+        // [wait_wb_top] timeouts (10 s each) until the app was restarted — the
+        // "stops working" failure mode observed in the field. Reconnecting is cheap
+        // and idempotent, so err on the side of reconnect.
+        unsafe { self.shell_windows.Count().is_ok() }
     }
 }
 

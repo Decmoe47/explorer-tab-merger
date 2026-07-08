@@ -6,6 +6,7 @@
 //! No logging on the happy path — the spec mandates a silent log for routine operation.
 //! Only errors and the IShellWindows snapshot (on lookup failure) are written.
 
+use std::cell::Cell;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,15 @@ const WAIT_WB_POLL_MS: u64 = 25;
 /// If this fires we know navigation truly landed; if it doesn't, Explorer never made
 /// the trip and the new tab is stuck at "This PC" / default-tab content.
 const NAV_COMPLETE_TIMEOUT_MS: u64 = 3_000;
+
+thread_local! {
+    /// True while a merge is running. `pump_until_navigated` dispatches queued
+    /// messages, which can deliver another window's SHOW event mid-merge; without
+    /// this guard that would start a NESTED merge whose multi-second waits stall the
+    /// outer one and interleave state. Nested arrivals are degraded gracefully: the
+    /// window is uncloaked and left as a normal standalone window.
+    static MERGING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Called on `EVENT_OBJECT_CREATE`. Fires before the window's first paint, so cloaking
 /// here actually prevents the visible flash during a merge.
@@ -83,10 +93,20 @@ pub fn on_window_shown(shell_windows: &IShellWindows, hwnd: HWND) {
         }
     };
 
+    // Re-entrancy guard: if this SHOW event was dispatched from inside a running
+    // merge's message pump, don't nest — hand the window back and let it live.
+    if MERGING.with(|m| m.get()) {
+        cloak::uncloak(hwnd);
+        return;
+    }
+
     // Real merge. Window was cloaked at CREATE; on success Quit() destroys it (still
     // invisible) and we `forget` it in the tracker; on failure we uncloak to hand it
     // back to the user.
-    match try_merge(shell_windows, hwnd, host) {
+    MERGING.with(|m| m.set(true));
+    let result = try_merge(shell_windows, hwnd, host);
+    MERGING.with(|m| m.set(false));
+    match result {
         Ok(()) => cloak::forget(hwnd),
         Err(e) => {
             log::write(&format!("merge failed for {:?}: {:?}", hwnd.0, e));
@@ -211,6 +231,7 @@ fn pump_until_navigated(
             break;
         }
         cloak::touch(keepalive_hwnd);
+        cloak::sweep_stale(); // see wait_for_new_tab for why
         let remaining_ms = (deadline - now).as_millis().min(50) as u32;
         unsafe {
             // Wait until a message arrives or up to remaining_ms.
@@ -242,6 +263,11 @@ fn wait_for_new_tab(host: HWND, before: &[HWND], keepalive_hwnd: HWND) -> Option
             }
         }
         cloak::touch(keepalive_hwnd);
+        // Run the safety net from inside the wait: the watchdog's WM_TIMER can't be
+        // delivered while we block here, so without this, OTHER queued windows
+        // (cloaked at CREATE, waiting their turn) would stay invisible for the whole
+        // duration of this wait — the "freeze" the user perceives under load.
+        cloak::sweep_stale();
         sleep(Duration::from_millis(WAIT_NEW_TAB_POLL_MS));
     }
     None
@@ -258,6 +284,7 @@ fn wait_for_wb_for_top_level(
             return Some(wb);
         }
         cloak::touch(keepalive_hwnd);
+        cloak::sweep_stale(); // see wait_for_new_tab for why
         sleep(Duration::from_millis(WAIT_WB_POLL_MS));
     }
     None
@@ -289,6 +316,7 @@ fn wait_for_new_host_entry(
             return find_last_wb_for_top(shell_windows, host);
         }
         cloak::touch(keepalive_hwnd);
+        cloak::sweep_stale(); // see wait_for_new_tab for why
         sleep(Duration::from_millis(WAIT_WB_POLL_MS));
     }
     if count_entries_for_top(shell_windows, host) > base_count {
