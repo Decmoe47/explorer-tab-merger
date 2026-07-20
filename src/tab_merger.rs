@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result as WinResult, BSTR, VARIANT};
 use windows::Win32::Foundation::{E_FAIL, HWND};
-use windows::Win32::UI::Shell::{IShellWindows, IWebBrowser2};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+use windows::Win32::UI::Shell::{IShellWindows, IWebBrowser2, ShellWindows};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage,
     MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
@@ -68,7 +69,7 @@ pub fn on_window_created(hwnd: HWND) {
 }
 
 /// Called on `EVENT_OBJECT_SHOW`.
-pub fn on_window_shown(shell_windows: &IShellWindows, hwnd: HWND) {
+pub fn on_window_shown(hwnd: HWND) {
     let class = match win_util::get_window_class(hwnd) {
         Some(c) => c,
         None => return,
@@ -100,11 +101,28 @@ pub fn on_window_shown(shell_windows: &IShellWindows, hwnd: HWND) {
         return;
     }
 
+    // Create a FRESH IShellWindows proxy for THIS merge. A long-lived proxy
+    // eventually goes stale — it stops reflecting newly-opened windows while
+    // Count() keeps succeeding, so there's no reliable staleness signal (this is
+    // exactly why v1.0.2's is_alive check couldn't catch it). Every merge then
+    // failed with [wait_wb_top] until the app was restarted — the "used it a while,
+    // stops merging" the user reported. Re-creating per merge costs a few ms, only
+    // on the low-frequency merge path, and always sees the current window set.
+    let shell_windows: IShellWindows =
+        match unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) } {
+            Ok(sw) => sw,
+            Err(e) => {
+                log::write(&format!("CoCreateInstance(ShellWindows) failed: {:?}", e));
+                cloak::uncloak(hwnd);
+                return;
+            }
+        };
+
     // Real merge. Window was cloaked at CREATE; on success Quit() destroys it (still
     // invisible) and we `forget` it in the tracker; on failure we uncloak to hand it
     // back to the user.
     MERGING.with(|m| m.set(true));
-    let result = try_merge(shell_windows, hwnd, host);
+    let result = try_merge(&shell_windows, hwnd, host);
     MERGING.with(|m| m.set(false));
     match result {
         Ok(()) => cloak::forget(hwnd),

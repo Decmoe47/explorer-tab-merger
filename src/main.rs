@@ -3,22 +3,19 @@
 //! Explorer Tab Merger — process entry.
 //!
 //! Single STA thread, single COM apartment, single GetMessage loop. New-window detection
-//! uses `SetWinEventHook` covering `EVENT_OBJECT_CREATE..EVENT_OBJECT_SHOW`; CREATE
-//! fires before first paint so we can DWM-cloak in time, SHOW triggers the actual
-//! merge. Both callbacks run on this thread's message queue (via WINEVENT_OUTOFCONTEXT),
-//! so the merge happens synchronously inside the callback.
+//! uses `SetWinEventHook` covering `EVENT_OBJECT_CREATE..EVENT_OBJECT_SHOW`; CREATE fires
+//! before first paint so we can cloak in time, SHOW triggers the merge. Both callbacks
+//! run on this thread's message queue (via WINEVENT_OUTOFCONTEXT), so the merge happens
+//! synchronously inside the callback.
+//!
+//! We do NOT hold a long-lived `IShellWindows` proxy: it goes stale over time (stops
+//! seeing new windows while Count() keeps succeeding). Each merge creates its own fresh
+//! proxy — see `tab_merger::on_window_shown`.
 
-use std::cell::RefCell;
 use std::env;
-use std::rc::Rc;
 
-use windows::core::Result as WinResult;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
-use windows::Win32::UI::Shell::{IShellWindows, ShellWindows};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, EVENT_OBJECT_CREATE,
     EVENT_OBJECT_SHOW, MSG, WM_TIMER,
@@ -29,59 +26,14 @@ use explorer_tab_merger::{
 };
 
 const WATCHDOG_TIMER_ID: usize = 1;
-/// Watchdog ticks every 1 s. Two jobs: drive cloak::sweep_stale (safety net for stuck
-/// cloaks; threshold 5 s) and probe IShellWindows for an Explorer.exe-crash reconnect.
-/// Tick body is microseconds: a hashmap scan + one COM Count() call.
+/// Watchdog ticks every 1 s solely to drive `cloak::sweep_stale` — the safety net that
+/// un-hides any window left cloaked longer than the stale threshold. (Merges also sweep
+/// from inside their wait loops; this covers the idle-between-merges case.) Tick body is
+/// microseconds: a hashmap scan.
 const WATCHDOG_INTERVAL_MS: u32 = 1_000;
 
-struct App {
-    shell_windows: IShellWindows,
-    /// Held to keep the WinEvent hook alive; dropped on shutdown to unhook.
-    _hook: Option<shell_events::Subscription>,
-}
-
-impl App {
-    fn new() -> WinResult<Self> {
-        let shell_windows: IShellWindows =
-            unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)? };
-        Ok(Self {
-            shell_windows,
-            _hook: None,
-        })
-    }
-
-    fn install_hook(this: Rc<RefCell<Self>>) -> WinResult<()> {
-        let weak = Rc::downgrade(&this);
-        let hook = shell_events::subscribe(move |event: u32, hwnd: HWND| {
-            match event {
-                EVENT_OBJECT_CREATE => tab_merger::on_window_created(hwnd),
-                EVENT_OBJECT_SHOW => {
-                    if let Some(app) = weak.upgrade() {
-                        let sw = app.borrow().shell_windows.clone();
-                        tab_merger::on_window_shown(&sw, hwnd);
-                    }
-                }
-                _ => {}
-            }
-        })?;
-        this.borrow_mut()._hook = Some(hook);
-        Ok(())
-    }
-
-    fn is_alive(&self) -> bool {
-        // ANY failure means our ShellWindows proxy is unusable — a healthy Count()
-        // never fails. Explorer restarts surface as different HRESULTs depending on
-        // timing (RPC_E_DISCONNECTED, 0x800706BA "RPC server unavailable", ...).
-        // We previously only treated RPC_E_DISCONNECTED as dead, which left us
-        // permanently attached to a dead proxy: every merge then failed with
-        // [wait_wb_top] timeouts (10 s each) until the app was restarted — the
-        // "stops working" failure mode observed in the field. Reconnecting is cheap
-        // and idempotent, so err on the side of reconnect.
-        unsafe { self.shell_windows.Count().is_ok() }
-    }
-}
-
 fn main() {
+    // Refuse to start a second instance.
     let _guard = match single_instance::acquire() {
         Some(g) => g,
         None => return,
@@ -95,6 +47,7 @@ fn main() {
         }
     }
 
+    // Idempotent autostart. Best-effort.
     if let Ok(exe) = env::current_exe() {
         if let Err(e) = autostart::ensure_run(&exe) {
             log::write(&format!("autostart register failed: {:?}", e));
@@ -111,50 +64,48 @@ fn main() {
         ));
     }
 
-    // Salvage anything a previous crashed instance left behind (cloaked Explorer windows
-    // that are still on screen but invisible).
+    // Salvage anything a previous crashed instance left cloaked (invisible).
     cloak::recover_orphans();
 
-    let app = match App::new() {
-        Ok(a) => Rc::new(RefCell::new(a)),
+    // Install the WinEvent hook. Each SHOW handler creates its own fresh IShellWindows,
+    // so the hook callback needs no shared COM state.
+    let _hook = match shell_events::subscribe(|event: u32, hwnd: HWND| match event {
+        EVENT_OBJECT_CREATE => tab_merger::on_window_created(hwnd),
+        EVENT_OBJECT_SHOW => tab_merger::on_window_shown(hwnd),
+        _ => {}
+    }) {
+        Ok(h) => h,
         Err(e) => {
-            log::write(&format!("CoCreateInstance(ShellWindows) failed: {:?}", e));
+            log::write(&format!("SetWinEventHook failed: {:?}", e));
             unsafe { CoUninitialize() };
             return;
         }
     };
 
-    if let Err(e) = App::install_hook(app.clone()) {
-        log::write(&format!("SetWinEventHook failed: {:?}", e));
-        unsafe { CoUninitialize() };
-        return;
-    }
-
     unsafe {
         SetTimer(HWND(std::ptr::null_mut()), WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None);
     }
 
-    run_message_loop(app.clone());
+    run_message_loop();
 
     unsafe {
         let _ = KillTimer(HWND(std::ptr::null_mut()), WATCHDOG_TIMER_ID);
     }
 
-    // Best-effort cleanup before exit: anything we left cloaked must be restored, or the
-    // user gets a permanently invisible Explorer window.
+    // Best-effort cleanup: restore anything we left cloaked before exiting.
     cloak::uncloak_all();
 
-    drop(app);
+    drop(_hook);
     unsafe { CoUninitialize() };
 }
 
-fn run_message_loop(app: Rc<RefCell<App>>) {
+fn run_message_loop() {
     unsafe {
         let mut msg = MSG::default();
         loop {
             let r = GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0);
             if r.0 == 0 {
-                break;
+                break; // WM_QUIT
             }
             if r.0 == -1 {
                 log::write("GetMessageW returned -1");
@@ -162,7 +113,7 @@ fn run_message_loop(app: Rc<RefCell<App>>) {
             }
 
             if msg.message == WM_TIMER && msg.wParam.0 == WATCHDOG_TIMER_ID {
-                watchdog_tick(&app);
+                cloak::sweep_stale();
                 continue;
             }
 
@@ -170,27 +121,4 @@ fn run_message_loop(app: Rc<RefCell<App>>) {
             DispatchMessageW(&msg);
         }
     }
-}
-
-fn watchdog_tick(app: &Rc<RefCell<App>>) {
-    // Safety net: uncloak any window we cloaked but never finished processing. Cheap.
-    cloak::sweep_stale();
-
-    if app.borrow().is_alive() {
-        return;
-    }
-
-    log::write("ShellWindows disconnected; reconnecting");
-
-    let new_app = match App::new() {
-        Ok(a) => a,
-        Err(e) => {
-            log::write(&format!("reconnect failed: {:?}", e));
-            return;
-        }
-    };
-    // The WinEvent hook is independent of the COM channel; preserve it across reconnect.
-    let old_hook = app.borrow_mut()._hook.take();
-    *app.borrow_mut() = new_app;
-    app.borrow_mut()._hook = old_hook;
 }
