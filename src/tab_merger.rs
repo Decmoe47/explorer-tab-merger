@@ -6,7 +6,7 @@
 //! No logging on the happy path — the spec mandates a silent log for routine operation.
 //! Only errors and the IShellWindows snapshot (on lookup failure) are written.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -41,10 +41,15 @@ const NAV_COMPLETE_TIMEOUT_MS: u64 = 3_000;
 thread_local! {
     /// True while a merge is running. `pump_until_navigated` dispatches queued
     /// messages, which can deliver another window's SHOW event mid-merge; without
-    /// this guard that would start a NESTED merge whose multi-second waits stall the
-    /// outer one and interleave state. Nested arrivals are degraded gracefully: the
-    /// window is uncloaked and left as a normal standalone window.
+    /// serialization that would start a NESTED merge whose multi-second waits stall
+    /// the outer one and interleave state.
     static MERGING: Cell<bool> = const { Cell::new(false) };
+
+    /// Windows that arrived (their SHOW fired) while a merge was already running.
+    /// They stay cloaked and get processed by the active merge driver once it
+    /// finishes the current window. This is what makes "open 4-5 folders at once"
+    /// all merge, instead of the later ones being dropped.
+    static PENDING: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Called on `EVENT_OBJECT_CREATE`. Fires before the window's first paint, so cloaking
@@ -69,23 +74,65 @@ pub fn on_window_created(hwnd: HWND) {
 }
 
 /// Called on `EVENT_OBJECT_SHOW`.
+///
+/// Fast-filters non-Explorer windows. If a merge is already running (we're nested
+/// inside its message pump), the window is queued and processed by the active driver
+/// when it finishes the current one — this is what lets a rapid "open 4-5 folders at
+/// once" all merge, instead of the later ones being dropped. Otherwise this call
+/// becomes the driver: it processes this window, then drains anything that queued up
+/// while it worked.
 pub fn on_window_shown(hwnd: HWND) {
-    let class = match win_util::get_window_class(hwnd) {
-        Some(c) => c,
-        None => return,
-    };
-    if class != win_util::CABINET_WCLASS {
-        return; // very frequent path
+    if win_util::get_window_class(hwnd).as_deref() != Some(win_util::CABINET_WCLASS) {
+        return; // not File Explorer — very frequent path
     }
 
-    // Multi-tab → existing window being re-shown. Defensive uncloak in case some path
-    // cloaked it (idempotent for windows we don't track).
+    // A merge is in progress: queue this window (it stays cloaked) and let the active
+    // driver handle it. Do NOT nest — nested merges stall each other.
+    if MERGING.with(|m| m.get()) {
+        PENDING.with(|p| p.borrow_mut().push(hwnd));
+        return;
+    }
+
+    // Become the merge driver: process this window, then drain the backlog that
+    // accumulates (via re-entrant on_window_shown calls) while we work.
+    MERGING.with(|m| m.set(true));
+    process_window(hwnd);
+    loop {
+        let next = PENDING.with(|p| {
+            let mut q = p.borrow_mut();
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0)) // FIFO: process in the order the user opened them
+            }
+        });
+        match next {
+            Some(h) => process_window(h),
+            None => break,
+        }
+    }
+    MERGING.with(|m| m.set(false));
+}
+
+/// Process one candidate window end-to-end. Called only by the merge driver in
+/// `on_window_shown`, never nested. Re-validates the window first, because it may have
+/// sat in the queue briefly and changed state (closed, gained tabs, etc.).
+fn process_window(hwnd: HWND) {
+    match win_util::get_window_class(hwnd) {
+        Some(ref c) if c == win_util::CABINET_WCLASS => {}
+        _ => {
+            cloak::uncloak(hwnd); // no longer a plain Explorer window (or gone)
+            return;
+        }
+    }
+
+    // Multi-tab → an existing window being re-shown, not a fresh single-tab window.
     if win_util::find_tab_handles(hwnd).len() > 1 {
         cloak::uncloak(hwnd);
         return;
     }
 
-    // First Explorer window of the session — no host to merge into.
+    // No host to merge into (e.g. first window of the session).
     let host = match win_util::select_host(hwnd) {
         Some(h) => h,
         None => {
@@ -94,20 +141,13 @@ pub fn on_window_shown(hwnd: HWND) {
         }
     };
 
-    // Re-entrancy guard: if this SHOW event was dispatched from inside a running
-    // merge's message pump, don't nest — hand the window back and let it live.
-    if MERGING.with(|m| m.get()) {
-        cloak::uncloak(hwnd);
-        return;
-    }
-
     // Create a FRESH IShellWindows proxy for THIS merge. A long-lived proxy
-    // eventually goes stale — it stops reflecting newly-opened windows while
-    // Count() keeps succeeding, so there's no reliable staleness signal (this is
-    // exactly why v1.0.2's is_alive check couldn't catch it). Every merge then
-    // failed with [wait_wb_top] until the app was restarted — the "used it a while,
-    // stops merging" the user reported. Re-creating per merge costs a few ms, only
-    // on the low-frequency merge path, and always sees the current window set.
+    // eventually goes stale — it stops reflecting newly-opened windows while Count()
+    // keeps succeeding, so there's no reliable staleness signal (this is exactly why
+    // v1.0.2's is_alive check couldn't catch it). Every merge then failed with
+    // [wait_wb_top] until the app was restarted — the "used it a while, stops merging"
+    // the user reported. Re-creating per merge costs a few ms, only on the
+    // low-frequency merge path, and always sees the current window set.
     let shell_windows: IShellWindows =
         match unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) } {
             Ok(sw) => sw,
@@ -118,13 +158,9 @@ pub fn on_window_shown(hwnd: HWND) {
             }
         };
 
-    // Real merge. Window was cloaked at CREATE; on success Quit() destroys it (still
-    // invisible) and we `forget` it in the tracker; on failure we uncloak to hand it
-    // back to the user.
-    MERGING.with(|m| m.set(true));
-    let result = try_merge(&shell_windows, hwnd, host);
-    MERGING.with(|m| m.set(false));
-    match result {
+    // Window was cloaked at CREATE; on success Quit() destroys it (still invisible) and
+    // we `forget` it in the tracker; on failure we uncloak to hand it back to the user.
+    match try_merge(&shell_windows, hwnd, host) {
         Ok(()) => cloak::forget(hwnd),
         Err(e) => {
             log::write(&format!("merge failed for {:?}: {:?}", hwnd.0, e));
