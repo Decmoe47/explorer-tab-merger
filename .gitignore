@@ -1,0 +1,8 @@
+/target
+*.pdb
+*.exp
+*.lib
+.vs/
+.vscode/
+.claude/
+/dist
