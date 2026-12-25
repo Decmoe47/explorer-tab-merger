@@ -18,6 +18,23 @@
 
 Windows 11 supports tabs in File Explorer, but new windows still open as separate top-level windows. Tools like [w4po/ExplorerTabUtility](https://github.com/w4po/ExplorerTabUtility) solve this with a larger UI stack. This fork keeps the Rust + Win32 + Shell COM core and adds a native tray menu, selection restoration, and same-directory tab reuse without introducing a GUI framework.
 
+### What this fork implements
+
+- Watches newly created File Explorer windows and merges them into an existing tab host.
+- Chooses the host with the most tabs and starts a new host after the per-host tab limit is reached.
+- Reuses an existing tab for the same directory and restores the selected files.
+- Adds a native tray menu for automatic merging, same-directory reuse, and autostart.
+- Persists settings under `HKCU\Software\ExplorerTabMerger` and writes rotating error logs only when needed.
+- Keeps the process headless and lightweight by using Rust, Win32, Shell COM, and Windows event hooks without a GUI framework.
+
+### Changes in this fork
+
+- Ported the Explorer tab-merging core to a small Rust/Win32 executable.
+- Added native tray controls and persistent settings.
+- Added selected-file restoration when reusing a directory tab.
+- Added same-directory tab reuse and host selection based on current tab count.
+- Added single-instance protection, conflict detection, autostart management, and rotating logs.
+
 ### System Requirements
 
 - Windows 11, version 22H2 or later (needs native File Explorer tabs)
@@ -107,6 +124,23 @@ Core mechanisms (the undocumented `WM_COMMAND 0xA21B` "new tab" command, `WS_EX_
 ### 为什么需要它
 
 Windows 11 已经原生支持文件资源管理器的标签页，但新窗口仍然会打开为独立的顶层窗口。本 fork 保留 Rust + Win32 + Shell COM 技术路线，增加原生托盘、文件选中状态恢复和相同目录标签复用，不引入 GUI 框架。
+
+### 主要实现
+
+- 监听新创建的文件资源管理器窗口，并自动合并到已有标签页窗口。
+- 优先选择当前标签数最多的窗口作为 host，达到单个 host 的标签上限后自动创建新的 host。
+- 打开已存在的相同目录标签时直接复用，并恢复之前选中的文件。
+- 增加原生托盘菜单，可控制自动合并、相同目录复用和开机自启。
+- 设置持久化到 `HKCU\Software\ExplorerTabMerger`，错误日志按大小轮换，仅在发生问题时写入。
+- 使用 Rust、Win32、Shell COM 和 Windows 事件钩子实现后台功能，不引入 GUI 框架，保持程序体积和运行开销较小。
+
+### 这个 fork 改了什么
+
+- 将资源管理器标签合并核心整理为轻量 Rust/Win32 可执行程序。
+- 增加原生托盘控制和持久化设置。
+- 增加复用目录标签时的文件选中状态恢复。
+- 增加相同目录标签复用，并根据当前标签数量选择 host。
+- 增加单实例保护、冲突检测、开机自启管理和轮换日志。
 
 ### 系统要求
 

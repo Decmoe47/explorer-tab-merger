@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "explorer_tab_merger"
-version = "1.0.4"
+version = "1.0.5-beta"
 dependencies = [
  "windows",
  "windows-core",
